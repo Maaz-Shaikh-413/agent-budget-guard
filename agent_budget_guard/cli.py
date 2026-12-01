@@ -335,10 +335,11 @@ def web(
     database: Path = typer.Option(DEFAULT_IMPORT_DB, "--database", help="Path to the existing Codex usage SQLite ledger"),
     config_file: Path = typer.Option(DEFAULT_CONFIG_FILE, "--config-file", help="Path to local budget config JSON"),
     port: int = typer.Option(8000, "--port", min=1, max=65535, help="Local dashboard port"),
+    host: str = typer.Option("127.0.0.1", "--host", help="Dashboard bind address (defaults to loopback)"),
 ):
     """Start the local read-only web dashboard."""
-    console.print(f"[green]Dashboard available at http://127.0.0.1:{port}[/green]")
-    uvicorn.run(create_app(database, config_file), host="127.0.0.1", port=port)
+    console.print(f"[green]Dashboard available at http://{host}:{port}[/green]")
+    uvicorn.run(create_app(database, config_file), host=host, port=port)
 
 if __name__ == "__main__":
     app()

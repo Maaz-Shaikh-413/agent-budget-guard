@@ -20,6 +20,16 @@ Token counts are imported from local Codex CLI usage records. Any displayed cost
 
 The ledger and budget configuration are stored locally. The importer reads usage metadata and token counts; prompts and messages are not exported. CSV export contains usage metadata and counts only, not conversation content.
 
+### Public cloud demo
+
+Set `AGENT_BUDGET_GUARD_DEMO=true` in the web server environment to show clearly labelled synthetic sample usage. In this mode the web dashboard does not read Codex session files, the SQLite ledger, or the budget configuration. The sync endpoint is disabled and the dashboard is read-only. The normal local dashboard behavior remains the default when this variable is unset or not `true`.
+
+```bash
+AGENT_BUDGET_GUARD_DEMO=true python -m agent_budget_guard.cli web --host 0.0.0.0
+```
+
+The web command binds to `127.0.0.1` by default. Set `--host 0.0.0.0` only when the cloud runtime needs to accept external traffic.
+
 ## Tech stack
 
 - Python 3

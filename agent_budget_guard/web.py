@@ -1,9 +1,11 @@
 """Local aggregate usage dashboard backed by the Codex usage ledger."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import escape
+import os
 from pathlib import Path
 import sqlite3
+from typing import Optional
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -22,6 +24,30 @@ from agent_budget_guard.codex_reader import (
     load_codex_usage_totals,
 )
 from agent_budget_guard.dashboard import total_tokens
+
+
+def _demo_dashboard_data() -> dict:
+    """Return fixed synthetic aggregates without consulting any local data source."""
+    today = datetime.now(timezone.utc).date()
+    samples = [(0, 18400, 4200), (1, 12600, 3100), (2, 9200, 2400)]
+    # The dates only label illustrative bars; the token values are synthetic.
+    daily = [
+        {"date": (today - timedelta(days=offset)).isoformat(),
+         "input": inputs, "cached_input": inputs // 4, "output": outputs, "records": 4 - offset}
+        for offset, inputs, outputs in samples
+    ]
+    daily.reverse()
+    return {
+        "demo": True,
+        "data_label": "Synthetic sample usage · not real account data",
+        "refreshed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "records": 9,
+        "tokens": {"input": 40200, "cached_input": 10050, "output": 9700},
+        "budget": {"used": 49900, "budget": 100000, "remaining": 50100,
+                   "percentage": 49.9, "warning": False, "exceeded": False},
+        "daily": daily,
+        "daily_available": True,
+    }
 
 
 def _dashboard_data(database: Path, config_file: Path) -> dict:
@@ -54,22 +80,35 @@ def create_app(
     database: Path = DEFAULT_IMPORT_DB,
     config_file: Path = DEFAULT_CONFIG_FILE,
     sessions_dir: Path = DEFAULT_CODEX_SESSIONS,
+    demo: Optional[bool] = None,
 ) -> FastAPI:
     """Create a local dashboard app with explicit data paths."""
+    demo_mode = os.environ.get("AGENT_BUDGET_GUARD_DEMO", "").strip().lower() == "true" if demo is None else demo
     app = FastAPI(title="Agent Budget Guard", docs_url=None, redoc_url=None)
+    app.state.demo_mode = demo_mode
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> HTMLResponse:
-        return HTMLResponse(_PAGE)
+        page = _PAGE.replace("__DEMO_MODE__", "true" if demo_mode else "false")
+        page = page.replace("__DATA_SOURCE__", "DEMO · synthetic usage" if demo_mode else "Local usage")
+        if demo_mode:
+            page = page.replace('__SYNC_BUTTON__', '')
+        else:
+            page = page.replace('__SYNC_BUTTON__', '<button class="button primary" id="sync">Sync Codex usage</button>')
+        return HTMLResponse(page)
 
     @app.get("/api/dashboard")
     def dashboard_data() -> JSONResponse:
         """Return safe aggregate data only; never expose ledger rows."""
+        if demo_mode:
+            return JSONResponse(_demo_dashboard_data())
         return JSONResponse(_dashboard_data(database, config_file))
 
     @app.post("/api/sync")
     def sync_codex_usage() -> JSONResponse:
         """Run the existing deduplicating importer on explicit user request."""
+        if demo_mode:
+            return JSONResponse({"ok": False, "message": "Sync is disabled in demo mode."}, status_code=403)
         try:
             _totals, record_count, imported = import_codex_usage(sessions_dir, database)
             return JSONResponse({
@@ -97,15 +136,15 @@ _PAGE = r'''<!doctype html>
 @media(max-width:560px){.shell{padding:20px 14px 32px}.top{display:block}.brand{margin-bottom:16px}.actions{justify-content:flex-start}.statusline{text-align:left;margin:6px 0 12px}.grid{grid-template-columns:1fr 1fr}.metric-card{min-height:126px;padding:15px}.metric-card:last-child{grid-column:1/-1;min-height:110px}.metric{font-size:27px;margin-top:8px}.section{margin-top:13px}.budget-top{align-items:flex-start;flex-direction:column;gap:4px}.days{grid-template-columns:repeat(7,minmax(67px,1fr));overflow-x:auto;padding-bottom:5px}.day-date{font-size:10px}.bars{height:98px}.chart{overflow:hidden}.legend{font-size:11px}.budget-foot{gap:10px}.budget-foot span:last-child{text-align:right}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important}}
 </style></head><body><main class="shell">
-<header class="top"><div class="brand"><div class="mark" aria-hidden="true">A</div><div><div class="eyebrow">Usage dashboard</div><h1 class="title">Agent Budget Guard</h1></div></div><div class="actions"><span class="local"><i class="dot"></i>Local usage</span><button class="button" id="refresh">↻ &nbsp;Refresh</button><button class="button primary" id="sync">Sync Codex usage</button></div></header>
+<header class="top"><div class="brand"><div class="mark" aria-hidden="true">A</div><div><div class="eyebrow">Usage dashboard</div><h1 class="title">Agent Budget Guard</h1></div></div><div class="actions"><span class="local"><i class="dot"></i><span id="source">__DATA_SOURCE__</span></span><button class="button" id="refresh">↻ &nbsp;Refresh</button>__SYNC_BUTTON__</div></header>
 <div class="statusline" id="updated" aria-live="polite">Loading usage…</div><div id="app" aria-live="polite"></div>
 </main><script>
-const app=document.getElementById('app'), updated=document.getElementById('updated'), refresh=document.getElementById('refresh'), sync=document.getElementById('sync');
+const isDemo=__DEMO_MODE__, app=document.getElementById('app'), updated=document.getElementById('updated'), refresh=document.getElementById('refresh'), sync=document.getElementById('sync');
 const fmt=n=>Number(n||0).toLocaleString();
-function render(d){const t=d.tokens||{}, b=d.budget;let out=`<div class="grid"><section class="card metric-card accent-blue"><div class="label">Input tokens</div><div class="metric">${fmt(t.input)}</div><div class="metric-note">Across ${fmt(d.records)} recorded events</div></section><section class="card metric-card accent-teal"><div class="label">Cached input tokens</div><div class="metric">${fmt(t.cached_input)}</div><div class="metric-note">Included in input usage</div></section><section class="card metric-card accent-violet"><div class="label">Output tokens</div><div class="metric">${fmt(t.output)}</div><div class="metric-note">Generated by Codex</div></section></div>`;
+function render(d){const t=d.tokens||{}, b=d.budget;let out=isDemo?`<div class="notice section"><strong>DEMO:</strong> Synthetic sample usage · not real account data</div>`:'';out+=`<div class="grid"><section class="card metric-card accent-blue"><div class="label">Input tokens</div><div class="metric">${fmt(t.input)}</div><div class="metric-note">Across ${fmt(d.records)} recorded events</div></section><section class="card metric-card accent-teal"><div class="label">Cached input tokens</div><div class="metric">${fmt(t.cached_input)}</div><div class="metric-note">Included in input usage</div></section><section class="card metric-card accent-violet"><div class="label">Output tokens</div><div class="metric">${fmt(t.output)}</div><div class="metric-note">Generated by Codex</div></section></div>`;
 if(b){const state=b.exceeded?'exceeded':b.warning?'warning':'normal', label=b.exceeded?'Budget exceeded':b.warning?'Approaching budget':'Within budget', width=Math.max(0,Math.min(100,b.percentage));out+=`<section class="card section budget ${state}"><div class="section-head"><div><h2>Monthly token budget</h2><div class="hint">Current UTC month · input + output tokens</div></div><span class="badge">${label}</span></div><div class="budget-top"><div class="budget-main">${fmt(b.used)} <span class="hint">/ ${fmt(b.budget)} tokens</span></div><div class="budget-pct">${Number(b.percentage).toFixed(1)}%</div></div><div class="track" role="progressbar" aria-label="Monthly token budget" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100,b.percentage)}"><div class="fill" style="width:${width}%"></div></div><div class="budget-foot"><span>${fmt(b.remaining)} tokens remaining</span><span>${label}</span></div></section>`}else{out+=`<section class="card section"><div class="section-head"><div><h2>Monthly token budget</h2><div class="hint">Set a local token budget to track this month’s usage.</div></div></div></section>`}
 out+=`<section class="card section chart"><div class="section-head"><div><h2>Daily usage</h2><div class="hint">Last 7 UTC dates · each series scaled independently</div></div><div class="legend"><span><i class="swatch"></i>Input</span><span><i class="swatch out"></i>Output</span></div></div>`;
-if(!d.records)out+=`<div class="empty">No usage recorded yet. Use <strong>Sync Codex usage</strong> to import local usage.</div>`;else if(!d.daily_available)out+=`<div class="empty">Daily breakdown is unavailable because this ledger has no event timestamps.</div>`;else if(!d.daily?.length||!d.daily.some(x=>x.input||x.output))out+=`<div class="empty">No usage in the last 7 UTC dates.</div>`;else{const mi=Math.max(1,...d.daily.map(x=>x.input)),mo=Math.max(1,...d.daily.map(x=>x.output));out+='<div class="days">'+d.daily.map(x=>{const ih=x.input?Math.max(7,x.input/mi*100):0,oh=x.output?Math.max(7,x.output/mo*100):0;return `<div class="day"><div class="day-date">${x.date.slice(5)}</div><div class="bars" aria-label="${x.date}: ${fmt(x.input)} input, ${fmt(x.output)} output"><div class="bar input" style="--h:${ih}%" title="${fmt(x.input)} input tokens"></div><div class="bar output" style="--h:${oh}%" title="${fmt(x.output)} output tokens"></div></div><div class="day-values"><span>In <b>${fmt(x.input)}</b></span><span>Out <b>${fmt(x.output)}</b></span></div></div>`}).join('')+'</div>'}out+='</section>';if(!d.records)out=`<div class="notice" style="margin-top:16px">No usage recorded yet. Sync Codex usage to read your local session usage.</div>`+out;app.innerHTML=out;updated.textContent='Last refreshed '+new Date(d.refreshed_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})+' · local ledger'}
+if(!d.records)out+=`<div class="empty">No usage recorded yet. Use <strong>Sync Codex usage</strong> to import local usage.</div>`;else if(!d.daily_available)out+=`<div class="empty">Daily breakdown is unavailable because this ledger has no event timestamps.</div>`;else if(!d.daily?.length||!d.daily.some(x=>x.input||x.output))out+=`<div class="empty">No usage in the last 7 UTC dates.</div>`;else{const mi=Math.max(1,...d.daily.map(x=>x.input)),mo=Math.max(1,...d.daily.map(x=>x.output));out+='<div class="days">'+d.daily.map(x=>{const ih=x.input?Math.max(7,x.input/mi*100):0,oh=x.output?Math.max(7,x.output/mo*100):0;return `<div class="day"><div class="day-date">${x.date.slice(5)}</div><div class="bars" aria-label="${x.date}: ${fmt(x.input)} input, ${fmt(x.output)} output"><div class="bar input" style="--h:${ih}%" title="${fmt(x.input)} input tokens"></div><div class="bar output" style="--h:${oh}%" title="${fmt(x.output)} output tokens"></div></div><div class="day-values"><span>In <b>${fmt(x.input)}</b></span><span>Out <b>${fmt(x.output)}</b></span></div></div>`}).join('')+'</div>'}out+='</section>';if(!d.records&&!isDemo)out=`<div class="notice" style="margin-top:16px">No usage recorded yet. Sync Codex usage to read your local session usage.</div>`+out;app.innerHTML=out;updated.textContent='Last refreshed '+new Date(d.refreshed_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})+(isDemo?' · demo data':' · local ledger')}
 async function load(){refresh.disabled=true;try{const r=await fetch('/api/dashboard',{cache:'no-store'});if(!r.ok)throw Error('Could not refresh dashboard data.');render(await r.json())}catch(e){updated.innerHTML='<span class="error">'+e.message+'</span>'}finally{refresh.disabled=false}}
-refresh.addEventListener('click',load);sync.addEventListener('click',async()=>{sync.disabled=true;sync.textContent='Syncing…';updated.textContent='Reading local Codex sessions…';try{const r=await fetch('/api/sync',{method:'POST'}),data=await r.json();if(!r.ok||!data.ok)throw Error(data.message||'Codex usage sync failed.');render(data.dashboard);updated.textContent=`Sync complete · ${fmt(data.imported)} new record${data.imported===1?'':'s'} · last refreshed `+new Date(data.dashboard.refreshed_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})}catch(e){updated.innerHTML='<span class="error">'+e.message+'</span>'}finally{sync.disabled=false;sync.textContent='Sync Codex usage'}});load();
+refresh.addEventListener('click',load);if(sync)sync.addEventListener('click',async()=>{sync.disabled=true;sync.textContent='Syncing…';updated.textContent='Reading local Codex sessions…';try{const r=await fetch('/api/sync',{method:'POST'}),data=await r.json();if(!r.ok||!data.ok)throw Error(data.message||'Codex usage sync failed.');render(data.dashboard);updated.textContent=`Sync complete · ${fmt(data.imported)} new record${data.imported===1?'':'s'} · last refreshed `+new Date(data.dashboard.refreshed_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})}catch(e){updated.innerHTML='<span class="error">'+e.message+'</span>'}finally{sync.disabled=false;sync.textContent='Sync Codex usage'}});load();
 </script></body></html>'''

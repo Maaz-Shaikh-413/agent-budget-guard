@@ -2,6 +2,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -91,6 +92,45 @@ class WebDashboardTests(unittest.TestCase):
         self.assertEqual(first_data["imported"], 1)
         self.assertEqual(first_data["dashboard"]["tokens"]["output"], 3)
         self.assertEqual(second_data["imported"], 0)
+
+    def test_demo_mode_uses_only_synthetic_data_and_blocks_import(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            database, config, sessions = root / "usage.sqlite", root / "config.json", root / "sessions"
+            # These paths contain recognizable private values if demo code accidentally reads them.
+            sessions.mkdir()
+            (sessions / "private.jsonl").write_text(
+                '{"type":"token_usage_record","payload":{"response_id":"private-event",'
+                '"usage":{"input_tokens":999999,"output_tokens":999999}}}\n', encoding="utf-8")
+            with sqlite3.connect(database) as conn:
+                conn.execute("CREATE TABLE usage (source TEXT, event_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER, event_timestamp TEXT)")
+                conn.execute("INSERT INTO usage VALUES ('private-source','private-id','private-model',999999,999999,0,NULL)")
+            config.write_text('{"monthly_token_budget":1}', encoding="utf-8")
+            app = create_app(database, config, sessions, demo=True)
+            with patch("agent_budget_guard.web.import_codex_usage") as importer:
+                dashboard = self.endpoint(app, "/api/dashboard")
+                sync = self.endpoint(app, "/api/sync", "POST")
+                page = self.endpoint(app, "/")
+
+        body = dashboard.body.decode()
+        data = json.loads(body)
+        self.assertTrue(data["demo"])
+        self.assertEqual(data["data_label"], "Synthetic sample usage · not real account data")
+        self.assertEqual(data["tokens"]["input"], 40200)
+        self.assertNotIn("private", body)
+        self.assertNotIn("private-model", body)
+        self.assertEqual(sync.status_code, 403)
+        importer.assert_not_called()
+        page_body = page.body.decode()
+        self.assertIn("DEMO · synthetic usage", page_body)
+        self.assertIn("Synthetic sample usage", page_body)
+        self.assertNotIn('id="sync"', page_body)
+
+    def test_demo_mode_environment_flag_is_read_at_app_creation(self):
+        with patch.dict("os.environ", {"AGENT_BUDGET_GUARD_DEMO": "true"}):
+            app = create_app(Path("/does/not/exist/usage.sqlite"), Path("/private/config.json"), Path("/private/sessions"))
+        data = json.loads(self.endpoint(app, "/api/dashboard").body)
+        self.assertTrue(data["demo"])
 
 
 if __name__ == "__main__":

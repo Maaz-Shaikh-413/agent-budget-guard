@@ -168,6 +168,64 @@ class UsageBundleTests(unittest.TestCase):
             self.assertEqual(json.loads(dashboard.body)["records"], 2)
             self.assertEqual(json.loads(dashboard.body)["tokens"], {"input": 130, "cached_input": 40, "output": 30})
 
+    def test_user_b_forged_user_ids_cannot_read_or_import_into_user_a(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp) / "hosted.sqlite"
+            application = create_app(hosted_mode=True, hosted_database=db)
+            cookies_a = self.signup(application, "owner-a@example.com")
+            cookies_b = self.signup(application, "owner-b@example.com")
+            with connect(db) as conn:
+                ids = dict(conn.execute("SELECT email, id FROM users"))
+                conn.execute(
+                    "INSERT INTO usage(user_id, source, event_id, model, input_tokens, output_tokens, cached_input_tokens) "
+                    "VALUES (?, 'existing', 'private-a', 'model-a', 700, 70, 100)",
+                    (ids["owner-a@example.com"],),
+                )
+
+            # B supplies A's ID in both a query parameter and a header. The
+            # importer must still attach the record to B's validated session.
+            imported = self.import_bundle(
+                application,
+                self.make_bundle([self.record("private-b", input_tokens=11, cached_input_tokens=1, output_tokens=2)]),
+                cookies_b,
+                cookies_b["abg_csrf"],
+                query=f"user_id={ids['owner-a@example.com']}",
+                headers={"X-User-Id": ids["owner-a@example.com"]},
+            )
+            self.assertEqual(imported.status_code, 200, imported.body)
+            self.assertEqual(json.loads(imported.body)["imported"], 1)
+
+            # The same forged identity on a read request still returns B's
+            # own summary, while A's original totals and row remain unchanged.
+            dashboard_b = endpoint_call(
+                application,
+                "/api/me/dashboard",
+                cookies=cookies_b,
+                query=f"user_id={ids['owner-a@example.com']}",
+                headers={"X-User-Id": ids["owner-a@example.com"]},
+            )
+            dashboard_a = endpoint_call(application, "/api/me/dashboard", cookies=cookies_a)
+            self.assertEqual(dashboard_b.status_code, 200)
+            self.assertEqual(json.loads(dashboard_b.body)["tokens"],
+                             {"input": 11, "cached_input": 1, "output": 2})
+            self.assertEqual(json.loads(dashboard_a.body)["tokens"],
+                             {"input": 700, "cached_input": 100, "output": 70})
+
+            # A forged user_id in the JSON bundle is rejected and cannot
+            # mutate A's account, even when B sends the request.
+            forged_bundle = self.make_bundle(
+                [self.record("forged-owner", input_tokens=999, cached_input_tokens=0, output_tokens=999)],
+                user_id=ids["owner-a@example.com"],
+            )
+            rejected = self.import_bundle(application, forged_bundle, cookies_b, cookies_b["abg_csrf"])
+            self.assertEqual(rejected.status_code, 400)
+            with connect(db) as conn:
+                rows = conn.execute("SELECT user_id, event_id FROM usage ORDER BY user_id, event_id").fetchall()
+            self.assertEqual([(row[0], row[1]) for row in rows], [
+                (ids["owner-a@example.com"], "private-a"),
+                (ids["owner-b@example.com"], "private-b"),
+            ])
+
     def test_invalid_bundle_records_are_rejected_atomically(self):
         invalid_cases = [
             self.make_bundle(**{"version": 2}),

@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 from typing import Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from agent_budget_guard.budget import (
@@ -24,6 +24,14 @@ from agent_budget_guard.codex_reader import (
     load_codex_usage_totals,
 )
 from agent_budget_guard.dashboard import total_tokens
+from agent_budget_guard.hosted_db import migrate as migrate_hosted_db, connect as connect_hosted_db
+from agent_budget_guard.hosted_auth import (
+    CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, SESSION_HOURS, create_session,
+    clear_account_rate_limit, current_user, csrf_valid, normalize_email, rate_limited,
+    session_is_expired, token_hash, verify_password, utcnow,
+)
+from argon2 import PasswordHasher
+import secrets
 
 
 def _demo_dashboard_data() -> dict:
@@ -81,11 +89,20 @@ def create_app(
     config_file: Path = DEFAULT_CONFIG_FILE,
     sessions_dir: Path = DEFAULT_CODEX_SESSIONS,
     demo: Optional[bool] = None,
+    hosted_mode: bool = False,
+    hosted_database: Optional[Path] = None,
 ) -> FastAPI:
     """Create a local dashboard app with explicit data paths."""
-    demo_mode = os.environ.get("AGENT_BUDGET_GUARD_DEMO", "").strip().lower() == "true" if demo is None else demo
+    demo_mode = (hosted_mode or (os.environ.get("AGENT_BUDGET_GUARD_DEMO", "").strip().lower() == "true" if demo is None else demo))
     app = FastAPI(title="Agent Budget Guard", docs_url=None, redoc_url=None)
     app.state.demo_mode = demo_mode
+    app.state.hosted_mode = hosted_mode
+    app.state.hosted_database = hosted_database
+    secure_cookies = True
+    if hosted_mode:
+        if hosted_database is None:
+            raise ValueError("hosted_database is required when hosted_mode is enabled")
+        migrate_hosted_db(hosted_database)
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> HTMLResponse:
@@ -102,12 +119,14 @@ def create_app(
         """Return safe aggregate data only; never expose ledger rows."""
         if demo_mode:
             return JSONResponse(_demo_dashboard_data())
+        if hosted_mode:
+            return JSONResponse({"message": "Sign in to access a personal dashboard."}, status_code=401)
         return JSONResponse(_dashboard_data(database, config_file))
 
     @app.post("/api/sync")
     def sync_codex_usage() -> JSONResponse:
         """Run the existing deduplicating importer on explicit user request."""
-        if demo_mode:
+        if demo_mode or hosted_mode:
             return JSONResponse({"ok": False, "message": "Sync is disabled in demo mode."}, status_code=403)
         try:
             _totals, record_count, imported = import_codex_usage(sessions_dir, database)
@@ -120,7 +139,106 @@ def create_app(
         except (OSError, ValueError, sqlite3.Error) as error:
             return JSONResponse({"ok": False, "message": str(error)}, status_code=500)
 
+    if hosted_mode:
+        @app.get("/auth/csrf")
+        def issue_csrf() -> JSONResponse:
+            token = secrets.token_urlsafe(32)
+            response = JSONResponse({"csrf_token": token})
+            response.headers["Cache-Control"] = "no-store"
+            response.set_cookie(CSRF_COOKIE, token, httponly=False, secure=secure_cookies,
+                                samesite="lax", path="/", max_age=3600)
+            return response
+
+        @app.post("/auth/signup")
+        async def signup(request: Request) -> JSONResponse:
+            if not csrf_valid(request, require_https=secure_cookies):
+                return JSONResponse({"message": "Request could not be completed."}, status_code=403)
+            try:
+                payload = await request.json()
+            except (ValueError, UnicodeDecodeError):
+                payload = {}
+            email = normalize_email(payload.get("email") if isinstance(payload, dict) else None)
+            password = payload.get("password") if isinstance(payload, dict) else None
+            if not email or not isinstance(password, str) or not 12 <= len(password) <= 1024:
+                return JSONResponse({"message": "Enter a valid email and a password of at least 12 characters."}, status_code=400)
+            password_hash = PasswordHasher().hash(password)
+            try:
+                with connect_hosted_db(hosted_database) as conn:
+                    cursor = conn.execute(
+                        "INSERT INTO users(email, password_hash, created_at) VALUES (?, ?, ?)",
+                        (email, password_hash, utcnow().isoformat(timespec="seconds")),
+                    )
+                    user_id = cursor.lastrowid
+            except sqlite3.IntegrityError:
+                return JSONResponse({"message": "Could not create account with those details."}, status_code=400)
+            token, csrf, expires = create_session(hosted_database, user_id)
+            response = JSONResponse({"ok": True, "email": email}, status_code=201)
+            response.headers["Cache-Control"] = "no-store"
+            _set_auth_cookies(response, token, csrf, expires, secure_cookies)
+            return response
+
+        @app.post("/auth/login")
+        async def login(request: Request) -> JSONResponse:
+            if not csrf_valid(request, require_https=secure_cookies):
+                return JSONResponse({"message": "Request could not be completed."}, status_code=403)
+            try:
+                payload = await request.json()
+            except (ValueError, UnicodeDecodeError):
+                payload = {}
+            raw_email = payload.get("email") if isinstance(payload, dict) else None
+            email = normalize_email(raw_email) or "invalid-account"
+            password = payload.get("password") if isinstance(payload, dict) else None
+            password = password if isinstance(password, str) and len(password) <= 1024 else "invalid-password"
+            client = request.client.host if request.client else "unknown"
+            if rate_limited(hosted_database, email, client):
+                return JSONResponse({"message": "Unable to sign in. Try again later."}, status_code=429)
+            with connect_hosted_db(hosted_database) as conn:
+                user = conn.execute("SELECT id, email, password_hash, is_active FROM users WHERE email = ?", (email,)).fetchone()
+            valid = verify_password(password, user["password_hash"] if user and user["is_active"] else None)
+            if not user or not user["is_active"] or not valid:
+                return JSONResponse({"message": "Email or password is incorrect."}, status_code=401)
+            clear_account_rate_limit(hosted_database, email, client)
+            token, csrf, expires = create_session(hosted_database, user["id"])
+            response = JSONResponse({"ok": True, "email": user["email"]})
+            response.headers["Cache-Control"] = "no-store"
+            _set_auth_cookies(response, token, csrf, expires, secure_cookies)
+            return response
+
+        @app.get("/auth/me")
+        def whoami(request: Request) -> JSONResponse:
+            user = current_user(request, hosted_database)
+            if not user or session_is_expired(user):
+                if user:
+                    with connect_hosted_db(hosted_database) as conn:
+                        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash(request.cookies[SESSION_COOKIE]),))
+                return JSONResponse({"message": "Authentication required."}, status_code=401)
+            if not csrf_valid(request, user["csrf_token_hash"], require_https=secure_cookies):
+                return JSONResponse({"message": "Authentication required."}, status_code=401)
+            response = JSONResponse({"id": user["id"], "email": user["email"]})
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        @app.post("/auth/logout")
+        def logout(request: Request) -> JSONResponse:
+            user = current_user(request, hosted_database)
+            if not user or session_is_expired(user) or not csrf_valid(request, user["csrf_token_hash"], require_https=secure_cookies):
+                return JSONResponse({"message": "Request could not be completed."}, status_code=403)
+            with connect_hosted_db(hosted_database) as conn:
+                conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash(request.cookies[SESSION_COOKIE]),))
+            response = JSONResponse({"ok": True})
+            response.delete_cookie(SESSION_COOKIE, path="/", secure=secure_cookies, httponly=True, samesite="lax")
+            response.delete_cookie(CSRF_COOKIE, path="/", secure=secure_cookies, samesite="lax")
+            return response
+
     return app
+
+
+def _set_auth_cookies(response, token: str, csrf: str, expires: str, secure: bool) -> None:
+    expires_at = datetime.fromisoformat(expires)
+    response.set_cookie(SESSION_COOKIE, token, httponly=True, secure=secure, samesite="lax",
+                        path="/", max_age=SESSION_HOURS * 3600, expires=expires_at)
+    response.set_cookie(CSRF_COOKIE, csrf, httponly=False, secure=secure, samesite="lax",
+                        path="/", max_age=SESSION_HOURS * 3600, expires=expires_at)
 
 
 _PAGE = r'''<!doctype html>

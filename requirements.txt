@@ -3,6 +3,7 @@ rich
 fastapi
 uvicorn
 pytest
+argon2-cffi
 
 
 

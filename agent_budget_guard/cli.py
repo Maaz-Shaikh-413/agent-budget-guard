@@ -1,5 +1,6 @@
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import List
@@ -33,6 +34,7 @@ from agent_budget_guard.budget import (
     set_monthly_budget,
 )
 from agent_budget_guard.web import create_app
+from agent_budget_guard.usage_bundle import export_local_usage_bundle
 
 app = typer.Typer(
     help="Monitor AI coding agent budgets.",
@@ -260,6 +262,20 @@ def export(
         console.print(f"[red]Could not export Codex usage:[/red] {error}")
         raise typer.Exit(code=1)
     console.print(f"[green]Exported {count} usage record(s) to {output}.[/green]")
+
+
+@app.command("export-bundle")
+def export_bundle(
+    output: Path = typer.Option(Path("codex-usage-bundle.json"), "--output", help="Output JSON bundle path"),
+    database: Path = typer.Option(DEFAULT_IMPORT_DB, "--database", help="Path to the local Codex usage SQLite ledger"),
+):
+    """Export local usage metadata to a portable token-only JSON bundle."""
+    try:
+        count = export_local_usage_bundle(database, output)
+    except (ValueError, OSError, sqlite3.Error) as error:
+        console.print(f"[red]Could not export usage bundle:[/red] {error}")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Exported {count} token-only usage record(s) to {output}.[/green]")
 
 
 @app.command()

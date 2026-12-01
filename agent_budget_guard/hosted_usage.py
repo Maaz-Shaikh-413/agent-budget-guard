@@ -2,9 +2,11 @@
 
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 from typing import Optional
 
 from agent_budget_guard.hosted_db import connect
+from agent_budget_guard.usage_bundle import IMPORT_SOURCE, parse_usage_bundle
 
 
 def load_user_usage_summary(database: Path, user_id: int, today: Optional[date] = None) -> dict:
@@ -47,3 +49,31 @@ def load_user_usage_summary(database: Path, user_id: int, today: Optional[date] 
         "daily": daily,
         "daily_available": True,
     }
+
+
+def import_user_usage_bundle(database: Path, user_id: int, raw_bundle: bytes) -> dict:
+    """Atomically import a validated bundle as the session's user."""
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
+        raise ValueError("A valid authenticated user is required")
+    records = parse_usage_bundle(raw_bundle)
+    imported = 0
+    skipped = 0
+    with connect(database) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        account = conn.execute("SELECT id FROM users WHERE id = ? AND is_active = 1", (user_id,)).fetchone()
+        if account is None:
+            raise ValueError("A valid authenticated user is required")
+        for record in records:
+            cursor = conn.execute(
+                "INSERT INTO usage(user_id, source, event_id, model, input_tokens, output_tokens, "
+                "cached_input_tokens, event_timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(user_id, source, event_id) DO NOTHING",
+                (user_id, IMPORT_SOURCE, record["event_id"], record["model"],
+                 record["input_tokens"], record["output_tokens"],
+                 record["cached_input_tokens"], record["timestamp"]),
+            )
+            if cursor.rowcount:
+                imported += 1
+            else:
+                skipped += 1
+    return {"imported": imported, "skipped": skipped, "rejected": 0}

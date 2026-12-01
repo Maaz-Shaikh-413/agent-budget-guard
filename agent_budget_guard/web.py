@@ -31,6 +31,8 @@ from agent_budget_guard.hosted_auth import (
     session_is_expired, token_hash, verify_password, utcnow,
 )
 from agent_budget_guard.hosted_usage import load_user_usage_summary
+from agent_budget_guard.hosted_usage import import_user_usage_bundle
+from agent_budget_guard.usage_bundle import BundleValidationError, MAX_BUNDLE_BYTES
 from argon2 import PasswordHasher
 import secrets
 
@@ -175,6 +177,44 @@ def create_app(
                 return JSONResponse({"message": "Authentication required."}, status_code=401)
             data = load_user_usage_summary(hosted_database, user["id"])
             return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+        @app.post("/api/me/usage/import")
+        async def import_usage(request: Request) -> JSONResponse:
+            user = authenticated_user(request, hosted_database)
+            if not user:
+                return JSONResponse({"message": "Authentication required."}, status_code=401)
+            if not csrf_valid(request, user["csrf_token_hash"], require_https=secure_cookies):
+                return JSONResponse({"message": "Request could not be completed."}, status_code=403)
+            content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                return JSONResponse({"imported": 0, "skipped": 0, "rejected": 1,
+                                     "message": "Usage bundle was rejected."}, status_code=415)
+            content_length = request.headers.get("content-length")
+            if content_length is not None:
+                if not content_length.isdigit():
+                    return JSONResponse({"imported": 0, "skipped": 0, "rejected": 1,
+                                         "message": "Usage bundle was rejected."}, status_code=400)
+                if int(content_length) > MAX_BUNDLE_BYTES:
+                    return JSONResponse({"imported": 0, "skipped": 0, "rejected": 1,
+                                         "message": "Usage bundle was rejected."}, status_code=413)
+            body = bytearray()
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > MAX_BUNDLE_BYTES:
+                    return JSONResponse({"imported": 0, "skipped": 0, "rejected": 1,
+                                         "message": "Usage bundle was rejected."}, status_code=413)
+            try:
+                result = import_user_usage_bundle(hosted_database, user["id"], bytes(body))
+            except BundleValidationError as error:
+                return JSONResponse({"imported": 0, "skipped": 0, "rejected": error.rejected_count,
+                                     "message": "Usage bundle was rejected."}, status_code=error.status_code)
+            except ValueError:
+                return JSONResponse({"imported": 0, "skipped": 0, "rejected": 1,
+                                     "message": "Usage bundle could not be imported."}, status_code=400)
+            except sqlite3.Error:
+                return JSONResponse({"imported": 0, "skipped": 0, "rejected": 1,
+                                     "message": "Usage bundle could not be imported."}, status_code=500)
+            return JSONResponse({"ok": True, **result}, headers={"Cache-Control": "no-store"})
 
         @app.get("/auth/csrf")
         def issue_csrf() -> JSONResponse:

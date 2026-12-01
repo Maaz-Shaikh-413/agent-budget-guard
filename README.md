@@ -13,12 +13,15 @@ It is intended to make coding-agent usage easier to inspect and track over time.
 - **Seven-day chart:** Shows input and output token bars for the seven-day window ending on the latest timestamped usage date, in UTC.
 - **Monthly token budget alerts:** Configure a monthly input-plus-output token limit. The dashboard and budget status command report a warning at 80% and an exceeded state at 100%. Monthly totals use timestamped records in the current UTC calendar month.
 - **CSV export:** Writes timestamp, UTC date, model, and token counts from the SQLite ledger to a spreadsheet-friendly CSV file.
+- **Portable usage bundles:** Explicitly export normalized token-only JSON records for manual import into a hosted account.
 
 ## Cost estimates and privacy
 
 Token counts are imported from local Codex CLI usage records. Any displayed cost is an API-equivalent estimate calculated from the local pricing JSON supplied by the user. It is not an actual ChatGPT subscription charge, invoice, or billing record; missing model or cached-token prices can make an estimate incomplete or unavailable.
 
-The ledger and budget configuration are stored locally. The importer reads usage metadata and token counts; prompts and messages are not exported. CSV export contains usage metadata and counts only, not conversation content.
+The ledger and budget configuration are stored locally. The importer reads usage metadata and token counts; prompts and messages are not exported. CSV export contains usage metadata and counts only, not conversation content. `export-bundle` writes only event IDs (as opaque hashes), timestamps, model names, and token counts. It omits source paths and does not upload anything automatically. Bundle files are created with owner-only permissions where supported.
+
+When the FastAPI app is created with hosted mode enabled, usage import is available at `POST /api/me/usage/import`. It requires a valid hosted session, the CSRF token cookie/header, and a same-origin HTTPS request. The endpoint accepts only version 1 token-only JSON bundles and assigns records to the authenticated account; it never reads server-side Codex files. There is no automatic CLI upload or upload UI.
 
 ### Docker demo
 
@@ -87,6 +90,7 @@ Run `python -m agent_budget_guard.cli --help` for the root help and `python -m a
 | `budget --tokens COUNT` | Save a positive monthly input-plus-output token budget. |
 | `budget-status` | Show current UTC month's usage against the configured budget. |
 | `export` | Export token-only usage records as CSV. |
+| `export-bundle` | Write a portable version 1 JSON bundle of normalized token-only usage records. |
 | `record MODEL INPUT OUTPUT` | Append a manually supplied usage event to the separate JSONL usage file. |
 | `status` | Compare manually recorded JSONL usage with a dollar budget using the pricing file. |
 | `run COMMAND...` | Run a subprocess and return its exit status. The `--max-cost` option currently prints a limit but does not measure or stop the subprocess based on cost. |
@@ -101,9 +105,10 @@ python -m agent_budget_guard.cli web --port 8080
 python -m agent_budget_guard.cli budget --tokens 1000000
 python -m agent_budget_guard.cli budget-status
 python -m agent_budget_guard.cli export --format csv --output codex-usage.csv
+python -m agent_budget_guard.cli export-bundle --output codex-usage-bundle.json
 ```
 
-The Codex commands use `~/.codex/sessions` as their import source and `.agent-budget-guard/codex_usage.sqlite` as their ledger by default. `dashboard`, `budget-status`, and `export` accept `--database` to select another ledger. `dashboard` and the budget commands also accept `--config-file`; `codex-usage` and `dashboard` accept `--pricing-file`. Use each command's `--help` to see the exact options.
+The Codex commands use `~/.codex/sessions` as their import source and `.agent-budget-guard/codex_usage.sqlite` as their ledger by default. `dashboard`, `budget-status`, `export`, and `export-bundle` accept `--database` to select another ledger. `export-bundle` accepts `--output` to choose the JSON file path. `dashboard` and the budget commands also accept `--config-file`; `codex-usage` and `dashboard` accept `--pricing-file`. Use each command's `--help` to see the exact options.
 
 `record` and `status` use a separate JSONL file at `~/.agent-budget-guard/usage.jsonl`; `status` requires a pricing JSON file and accepts `--budget` and `--pricing-file` options.
 

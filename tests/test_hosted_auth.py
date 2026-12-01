@@ -6,6 +6,7 @@ from unittest.mock import patch
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from pathlib import Path
 
@@ -15,7 +16,8 @@ from agent_budget_guard.hosted_db import migrate
 from agent_budget_guard.web import create_app
 
 
-def call(app, path, method="GET", payload=None, cookies=None, csrf=None, origin="https://test"):
+def call(app, path, method="GET", payload=None, cookies=None, csrf=None, origin="https://test",
+         query="", extra_headers=None):
     route = next(r for r in app.routes if getattr(r, "path", None) == path and method in getattr(r, "methods", set()))
     body = json.dumps(payload or {}).encode()
     headers = [(b"content-type", b"application/json"), (b"host", b"test")]
@@ -25,8 +27,10 @@ def call(app, path, method="GET", payload=None, cookies=None, csrf=None, origin=
         headers.append((b"x-csrf-token", csrf.encode()))
     if origin is not None:
         headers.append((b"origin", origin.encode()))
+    for key, value in (extra_headers or {}).items():
+        headers.append((key.lower().encode(), str(value).encode()))
     scope = {"type": "http", "method": method, "path": path, "headers": headers,
-             "query_string": b"", "server": ("test", 80), "client": ("127.0.0.1", 1234),
+             "query_string": query.encode(), "server": ("test", 80), "client": ("127.0.0.1", 1234),
              "scheme": "https", "root_path": "", "http_version": "1.1"}
     sent = False
 
@@ -66,6 +70,18 @@ def response_cookie(response, name):
 
 
 class HostedAuthTests(unittest.TestCase):
+    @staticmethod
+    def signup(app, email):
+        import asyncio
+        csrf = response_cookies(call(app, "/auth/csrf"))["abg_csrf"]
+        response = asyncio.run(async_call(
+            app, "/auth/signup", "POST", {"email": email, "password": "long-enough-pass"},
+            {"abg_csrf": csrf}, csrf,
+        ))
+        if response.status_code != 201:
+            raise AssertionError(response.body)
+        return response_cookies(response)
+
     def test_migrations_are_versioned_idempotent_and_leave_other_database_files_alone(self):
         with tempfile.TemporaryDirectory() as temp:
             db = Path(temp) / "hosted.sqlite"
@@ -217,7 +233,9 @@ class HostedAuthTests(unittest.TestCase):
                 conn.execute("CREATE TABLE usage (model TEXT, input_tokens INTEGER, output_tokens INTEGER)")
                 conn.execute("INSERT INTO usage VALUES ('private-model', 999, 111)")
             app = create_app(database=local, hosted_mode=True, hosted_database=root / "hosted.sqlite")
-            with patch("agent_budget_guard.web.import_codex_usage") as importer:
+            with patch("agent_budget_guard.web.import_codex_usage") as importer, \
+                    patch("agent_budget_guard.web._dashboard_data", side_effect=AssertionError("local ledger read")), \
+                    patch("agent_budget_guard.web.load_user_usage_summary", side_effect=AssertionError("private data read")):
                 response = call(app, "/api/dashboard")
                 sync = call(app, "/api/sync", "POST")
             self.assertEqual(response.status_code, 200)
@@ -226,6 +244,62 @@ class HostedAuthTests(unittest.TestCase):
             self.assertNotIn(b"private-model", response.body)
             self.assertEqual(sync.status_code, 403)
             importer.assert_not_called()
+
+    def test_private_dashboard_and_api_isolate_two_users_and_ignore_supplied_user_ids(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            db = root / "hosted.sqlite"
+            app = create_app(database=root / "personal.sqlite", hosted_mode=True, hosted_database=db)
+            first_cookies = self.signup(app, "first@example.com")
+            second_cookies = self.signup(app, "second@example.com")
+            today = datetime.now(timezone.utc).date()
+            with sqlite3.connect(db) as conn:
+                users = dict(conn.execute("SELECT email, id FROM users"))
+                conn.executemany(
+                    "INSERT INTO usage(user_id, source, event_id, model, input_tokens, output_tokens, cached_input_tokens, event_timestamp) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (users["first@example.com"], "local-export", "a1", "model-a", 100, 10, 30, today.isoformat() + "T10:00:00Z"),
+                        (users["first@example.com"], "local-export", "a2", "model-a", 50, 8, 5, (today - timedelta(days=1)).isoformat() + "T10:00:00Z"),
+                        (users["first@example.com"], "local-export", "a3", "model-a", 15, 2, 0, None),
+                        (users["second@example.com"], "local-export", "b1", "model-b", 10000, 2000, 5000, today.isoformat() + "T11:00:00Z"),
+                    ],
+                )
+
+            first = call(app, "/api/me/dashboard", cookies=first_cookies)
+            second = call(app, "/api/me/dashboard", cookies=second_cookies)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.headers.get("cache-control"), "no-store")
+            self.assertEqual(json.loads(first.body)["records"], 3)
+            self.assertEqual(json.loads(first.body)["tokens"], {"input": 165, "cached_input": 35, "output": 20})
+            self.assertEqual(json.loads(second.body)["records"], 1)
+            self.assertEqual(json.loads(second.body)["tokens"], {"input": 10000, "cached_input": 5000, "output": 2000})
+            self.assertNotIn(b"model-b", first.body)
+            self.assertNotIn(b"model-a", second.body)
+
+            spoofed = call(
+                app, "/api/me/dashboard", cookies=first_cookies,
+                payload={"user_id": users["second@example.com"]},
+                query=f"user_id={users['second@example.com']}",
+                extra_headers={"X-User-Id": users["second@example.com"]},
+            )
+            self.assertEqual(json.loads(spoofed.body)["tokens"], {"input": 165, "cached_input": 35, "output": 20})
+
+            unauthorized_api = call(
+                app, "/api/me/dashboard", query=f"user_id={users['second@example.com']}",
+                extra_headers={"X-User-Id": users["second@example.com"]},
+            )
+            unauthorized_page = call(app, "/dashboard")
+            self.assertEqual(unauthorized_api.status_code, 401)
+            self.assertEqual(unauthorized_page.status_code, 401)
+
+            private_page = call(app, "/dashboard", cookies=first_cookies)
+            self.assertEqual(private_page.status_code, 200)
+            self.assertIn("Private usage", private_page.body.decode())
+            self.assertIn("/api/me/dashboard", private_page.body.decode())
+            self.assertIn('id="logout"', private_page.body.decode())
+            self.assertNotIn('id="sync"', private_page.body.decode())
+            self.assertNotIn("local session usage", private_page.body.decode())
 
 
 if __name__ == "__main__":

@@ -74,6 +74,18 @@ def current_user(request: Request, database: Path) -> Optional[sqlite3.Row]:
         ).fetchone()
 
 
+def authenticated_user(request: Request, database: Path) -> Optional[sqlite3.Row]:
+    """Return only a non-expired active user and discard expired sessions."""
+    user = current_user(request, database)
+    if user and session_is_expired(user):
+        token = request.cookies.get(SESSION_COOKIE)
+        if token:
+            with connect(database) as conn:
+                conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash(token),))
+        return None
+    return user
+
+
 def rate_limited(database: Path, email: str, client: str) -> bool:
     """Atomically reserve an attempt in account and IP throttles."""
     keys = _rate_keys(email, client)

@@ -27,9 +27,10 @@ from agent_budget_guard.dashboard import total_tokens
 from agent_budget_guard.hosted_db import migrate as migrate_hosted_db, connect as connect_hosted_db
 from agent_budget_guard.hosted_auth import (
     CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, SESSION_HOURS, create_session,
-    clear_account_rate_limit, current_user, csrf_valid, normalize_email, rate_limited,
+    authenticated_user, clear_account_rate_limit, current_user, csrf_valid, normalize_email, rate_limited,
     session_is_expired, token_hash, verify_password, utcnow,
 )
+from agent_budget_guard.hosted_usage import load_user_usage_summary
 from argon2 import PasswordHasher
 import secrets
 
@@ -112,6 +113,7 @@ def create_app(
             page = page.replace('__SYNC_BUTTON__', '')
         else:
             page = page.replace('__SYNC_BUTTON__', '<button class="button primary" id="sync">Sync Codex usage</button>')
+        page = page.replace('__LOGOUT_BUTTON__', '')
         return HTMLResponse(page)
 
     @app.get("/api/dashboard")
@@ -140,6 +142,40 @@ def create_app(
             return JSONResponse({"ok": False, "message": str(error)}, status_code=500)
 
     if hosted_mode:
+        @app.get("/dashboard", response_class=HTMLResponse)
+        def private_dashboard(request: Request) -> HTMLResponse:
+            user = authenticated_user(request, hosted_database)
+            if not user:
+                return HTMLResponse("Authentication required.", status_code=401)
+            page = _PAGE.replace("__DEMO_MODE__", "false")
+            page = page.replace("__DATA_SOURCE__", "Private usage")
+            page = page.replace("__SYNC_BUTTON__", "")
+            page = page.replace("__LOGOUT_BUTTON__", '<button class="button" id="logout">Log out</button>')
+            page = page.replace("fetch('/api/dashboard'", "fetch('/api/me/dashboard'")
+            page = page.replace("Set a local token budget to track this month’s usage.", "Monthly budget tracking is not configured for hosted accounts yet.")
+            page = page.replace(
+                "No usage recorded yet. Use <strong>Sync Codex usage</strong> to import local usage.",
+                "No private usage records yet.",
+            )
+            page = page.replace(
+                "No usage recorded yet. Sync Codex usage to read your local session usage.",
+                "No private usage records yet.",
+            )
+            page = page.replace(" · local ledger", " · private account")
+            page = page.replace("refresh.addEventListener('click',load);", "refresh.addEventListener('click',load);"
+                "document.getElementById('logout').addEventListener('click',async()=>{const c=document.cookie.split('; ').find(x=>x.startsWith('abg_csrf='));"
+                "const t=c?decodeURIComponent(c.slice('abg_csrf='.length)):'';const r=await fetch('/auth/logout',{method:'POST',headers:{'X-CSRF-Token':t}});"
+                "if(r.ok)location.href='/';else updated.textContent='Could not log out. Refresh and try again.'});")
+            return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+        @app.get("/api/me/dashboard")
+        def private_dashboard_data(request: Request) -> JSONResponse:
+            user = authenticated_user(request, hosted_database)
+            if not user:
+                return JSONResponse({"message": "Authentication required."}, status_code=401)
+            data = load_user_usage_summary(hosted_database, user["id"])
+            return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
         @app.get("/auth/csrf")
         def issue_csrf() -> JSONResponse:
             token = secrets.token_urlsafe(32)
@@ -254,7 +290,7 @@ _PAGE = r'''<!doctype html>
 @media(max-width:560px){.shell{padding:20px 14px 32px}.top{display:block}.brand{margin-bottom:16px}.actions{justify-content:flex-start}.statusline{text-align:left;margin:6px 0 12px}.grid{grid-template-columns:1fr 1fr}.metric-card{min-height:126px;padding:15px}.metric-card:last-child{grid-column:1/-1;min-height:110px}.metric{font-size:27px;margin-top:8px}.section{margin-top:13px}.budget-top{align-items:flex-start;flex-direction:column;gap:4px}.days{grid-template-columns:repeat(7,minmax(67px,1fr));overflow-x:auto;padding-bottom:5px}.day-date{font-size:10px}.bars{height:98px}.chart{overflow:hidden}.legend{font-size:11px}.budget-foot{gap:10px}.budget-foot span:last-child{text-align:right}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important}}
 </style></head><body><main class="shell">
-<header class="top"><div class="brand"><div class="mark" aria-hidden="true">A</div><div><div class="eyebrow">Usage dashboard</div><h1 class="title">Agent Budget Guard</h1></div></div><div class="actions"><span class="local"><i class="dot"></i><span id="source">__DATA_SOURCE__</span></span><button class="button" id="refresh">↻ &nbsp;Refresh</button>__SYNC_BUTTON__</div></header>
+<header class="top"><div class="brand"><div class="mark" aria-hidden="true">A</div><div><div class="eyebrow">Usage dashboard</div><h1 class="title">Agent Budget Guard</h1></div></div><div class="actions"><span class="local"><i class="dot"></i><span id="source">__DATA_SOURCE__</span></span><button class="button" id="refresh">↻ &nbsp;Refresh</button>__SYNC_BUTTON____LOGOUT_BUTTON__</div></header>
 <div class="statusline" id="updated" aria-live="polite">Loading usage…</div><div id="app" aria-live="polite"></div>
 </main><script>
 const isDemo=__DEMO_MODE__, app=document.getElementById('app'), updated=document.getElementById('updated'), refresh=document.getElementById('refresh'), sync=document.getElementById('sync');

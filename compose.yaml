@@ -1,0 +1,7 @@
+services:
+  dashboard:
+    build: .
+    environment:
+      AGENT_BUDGET_GUARD_DEMO: "true"
+    ports:
+      - "127.0.0.1:8000:8000"

@@ -1,0 +1,25 @@
+.git
+.venv
+**/.venv
+__pycache__
+**/__pycache__
+.pytest_cache
+**/.pytest_cache
+.agent-budget-guard
+**/.agent-budget-guard
+codex-usage.csv
+**/codex-usage.csv
+
+# Local Codex session data and personal usage databases
+.codex
+**/.codex
+**/sessions
+*.sqlite
+*.sqlite3
+*.db
+
+# Environment files may contain secrets
+.env
+.env.*
+**/.env
+**/.env.*

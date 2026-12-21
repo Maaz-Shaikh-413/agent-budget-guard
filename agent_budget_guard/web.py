@@ -8,7 +8,7 @@ import sqlite3
 from typing import Optional
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from agent_budget_guard.budget import (
     DEFAULT_CONFIG_FILE,
@@ -31,8 +31,8 @@ from agent_budget_guard.hosted_auth import (
     session_is_expired, token_hash, verify_password, utcnow,
 )
 from agent_budget_guard.hosted_usage import load_user_usage_summary
-from agent_budget_guard.hosted_usage import import_user_usage_bundle
-from agent_budget_guard.usage_bundle import BundleValidationError, MAX_BUNDLE_BYTES
+from agent_budget_guard.hosted_usage import import_user_usage_bundle, set_user_monthly_budget
+from agent_budget_guard.usage_bundle import BundleValidationError, MAX_BUNDLE_BYTES, parse_usage_bundle, IMPORT_SOURCE
 from argon2 import PasswordHasher
 import secrets
 
@@ -101,7 +101,9 @@ def create_app(
     app.state.demo_mode = demo_mode
     app.state.hosted_mode = hosted_mode
     app.state.hosted_database = hosted_database
-    secure_cookies = True
+    secure_cookies = os.environ.get(
+        "AGENT_BUDGET_GUARD_COOKIE_SECURE", "true"
+    ).strip().lower() in {"1", "true", "yes", "on"}
     if hosted_mode:
         if hosted_database is None:
             raise ValueError("hosted_database is required when hosted_mode is enabled")
@@ -109,6 +111,8 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> HTMLResponse:
+        if hosted_mode:
+            return HTMLResponse(_LANDING_PAGE)
         page = _PAGE.replace("__DEMO_MODE__", "true" if demo_mode else "false")
         page = page.replace("__DATA_SOURCE__", "DEMO · synthetic usage" if demo_mode else "Local usage")
         if demo_mode:
@@ -144,17 +148,25 @@ def create_app(
             return JSONResponse({"ok": False, "message": str(error)}, status_code=500)
 
     if hosted_mode:
+        @app.get("/login", response_class=HTMLResponse)
+        def login_page() -> HTMLResponse:
+            return HTMLResponse(_AUTH_PAGE.replace("__MODE__", "login"))
+
+        @app.get("/signup", response_class=HTMLResponse)
+        def signup_page() -> HTMLResponse:
+            return HTMLResponse(_AUTH_PAGE.replace("__MODE__", "signup"))
+
         @app.get("/dashboard", response_class=HTMLResponse)
         def private_dashboard(request: Request) -> HTMLResponse:
             user = authenticated_user(request, hosted_database)
             if not user:
-                return HTMLResponse("Authentication required.", status_code=401)
+                return RedirectResponse("/login?next=/dashboard", status_code=303)
             page = _PAGE.replace("__DEMO_MODE__", "false")
             page = page.replace("__DATA_SOURCE__", "Private usage")
             page = page.replace("__SYNC_BUTTON__", "")
             page = page.replace("__LOGOUT_BUTTON__", '<button class="button" id="logout">Log out</button>')
             page = page.replace("fetch('/api/dashboard'", "fetch('/api/me/dashboard'")
-            page = page.replace("Set a local token budget to track this month’s usage.", "Monthly budget tracking is not configured for hosted accounts yet.")
+            page = page.replace("Set a local token budget to track this month’s usage.", "Set a monthly token budget below to track this month’s usage.")
             page = page.replace(
                 "No usage recorded yet. Use <strong>Sync Codex usage</strong> to import local usage.",
                 "No private usage records yet.",
@@ -163,8 +175,14 @@ def create_app(
                 "No usage recorded yet. Sync Codex usage to read your local session usage.",
                 "No private usage records yet.",
             )
+            tools_markup = """<section class="card section" aria-label="Account usage tools"><div class="section-head"><div><h2>Import usage bundle</h2><div class="hint">Upload a JSON bundle exported by Agent Budget Guard. Only token metadata is imported.</div></div></div><input id="usage-file" type="file" accept="application/json,.json"><button class="button primary" id="import-usage" type="button">Import usage</button><div class="hint" id="import-result" aria-live="polite"></div><div style="height:1px;background:var(--line);margin:16px 0"></div><h2>Connect local Codex CLI</h2><div class="hint">Create a one-time sync token, then run <code>python -m agent_budget_guard.cli cloud-sync --url https://YOUR-DOMAIN --token YOUR_TOKEN</code> on your machine. Store the token securely.</div><button class="button" id="make-sync-token" type="button">Generate sync token</button><input id="sync-token" readonly placeholder="Token appears once here" style="width:100%;margin-top:8px"><div class="hint" id="sync-result" aria-live="polite"></div><div style="height:1px;background:var(--line);margin:16px 0"></div><h2>Monthly budget</h2><div class="hint">Set a token limit for the current UTC month.</div><div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px"><input id="monthly-budget" type="number" min="1" max="1000000000000000" step="1" placeholder="Monthly token limit" style="max-width:260px"><button class="button" id="save-budget" type="button">Save budget</button></div><div class="hint" id="budget-result" aria-live="polite"></div></section>"""
+            page = page.replace('<div class="statusline" id="updated" aria-live="polite">Loading usage…</div>', '<div class="statusline" id="updated" aria-live="polite">Loading usage…</div>' + tools_markup)
             page = page.replace(" · local ledger", " · private account")
             page = page.replace("refresh.addEventListener('click',load);", "refresh.addEventListener('click',load);"
+                "const csrfToken=()=>{const c=document.cookie.split('; ').find(x=>x.startsWith('abg_csrf='));return c?decodeURIComponent(c.slice('abg_csrf='.length)):''};"
+                "document.getElementById('make-sync-token').addEventListener('click',async()=>{const o=document.getElementById('sync-result');try{const r=await fetch('/api/me/sync-token',{method:'POST',headers:{'X-CSRF-Token':csrfToken()}});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Could not create token');document.getElementById('sync-token').value=d.token;o.textContent='Token generated. Copy it now; it will not be shown again.'}catch(e){o.textContent=e.message}});"
+                "document.getElementById('import-usage').addEventListener('click',async()=>{const f=document.getElementById('usage-file').files[0],o=document.getElementById('import-result');if(!f){o.textContent='Choose a JSON bundle first.';return}try{const raw=await f.text();JSON.parse(raw);const r=await fetch('/api/me/usage/import',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken()},body:raw});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Import failed.');o.textContent=`Imported ${d.imported}; skipped duplicates ${d.skipped}.`;await load()}catch(e){o.textContent=e.message}});"
+                "document.getElementById('save-budget').addEventListener('click',async()=>{const v=Number(document.getElementById('monthly-budget').value),o=document.getElementById('budget-result');if(!Number.isSafeInteger(v)||v<1){o.textContent='Enter a valid positive whole-number token limit.';return}try{const r=await fetch('/api/me/budget',{method:'PUT',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken()},body:JSON.stringify({monthly_tokens:v})});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Could not save budget.');o.textContent='Monthly budget saved.';await load()}catch(e){o.textContent=e.message}});"
                 "document.getElementById('logout').addEventListener('click',async()=>{const c=document.cookie.split('; ').find(x=>x.startsWith('abg_csrf='));"
                 "const t=c?decodeURIComponent(c.slice('abg_csrf='.length)):'';const r=await fetch('/auth/logout',{method:'POST',headers:{'X-CSRF-Token':t}});"
                 "if(r.ok)location.href='/';else updated.textContent='Could not log out. Refresh and try again.'});")
@@ -215,6 +233,65 @@ def create_app(
                 return JSONResponse({"imported": 0, "skipped": 0, "rejected": 1,
                                      "message": "Usage bundle could not be imported."}, status_code=500)
             return JSONResponse({"ok": True, **result}, headers={"Cache-Control": "no-store"})
+
+        @app.put("/api/me/budget")
+        async def update_hosted_budget(request: Request) -> JSONResponse:
+            user = authenticated_user(request, hosted_database)
+            if not user:
+                return JSONResponse({"message": "Authentication required."}, status_code=401)
+            if not csrf_valid(request, user["csrf_token_hash"], require_https=secure_cookies):
+                return JSONResponse({"message": "Request could not be completed."}, status_code=403)
+            try:
+                payload = await request.json()
+                if not isinstance(payload, dict) or set(payload) != {"monthly_tokens"}:
+                    raise ValueError("Invalid budget")
+                set_user_monthly_budget(hosted_database, user["id"], payload["monthly_tokens"])
+            except (ValueError, TypeError, UnicodeDecodeError):
+                return JSONResponse({"message": "Enter a valid positive whole-number token budget."}, status_code=400)
+            except sqlite3.Error:
+                return JSONResponse({"message": "Budget could not be saved."}, status_code=500)
+            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+        @app.post("/api/cloud-sync")
+        async def cloud_sync(request: Request) -> JSONResponse:
+            auth = request.headers.get("authorization", "")
+            if not auth.startswith("Bearer "):
+                return JSONResponse({"message": "A valid sync token is required."}, status_code=401)
+            digest = token_hash(auth[7:].strip())
+            with connect_hosted_db(hosted_database) as conn:
+                account = conn.execute("SELECT user_id FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL", (digest,)).fetchone()
+            if not account:
+                return JSONResponse({"message": "A valid sync token is required."}, status_code=401)
+            content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                return JSONResponse({"message": "Send a JSON usage bundle."}, status_code=415)
+            body = bytearray()
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > MAX_BUNDLE_BYTES:
+                    return JSONResponse({"message": "Usage bundle is too large."}, status_code=413)
+            try:
+                result = import_user_usage_bundle(hosted_database, int(account["user_id"]), bytes(body))
+            except BundleValidationError as error:
+                return JSONResponse({"message": "Usage bundle was rejected."}, status_code=error.status_code)
+            except (ValueError, sqlite3.Error):
+                return JSONResponse({"message": "Usage bundle could not be imported."}, status_code=400)
+            return JSONResponse({"ok": True, **result}, headers={"Cache-Control": "no-store"})
+
+        @app.post("/api/me/sync-token")
+        def create_sync_token(request: Request) -> JSONResponse:
+            user = authenticated_user(request, hosted_database)
+            if not user:
+                return JSONResponse({"message": "Authentication required."}, status_code=401)
+            if not csrf_valid(request, user["csrf_token_hash"], require_https=secure_cookies):
+                return JSONResponse({"message": "Request could not be completed."}, status_code=403)
+            raw = "abg_" + secrets.token_urlsafe(36)
+            with connect_hosted_db(hosted_database) as conn:
+                conn.execute("UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                             (utcnow().isoformat(timespec="seconds"), user["id"]))
+                conn.execute("INSERT INTO api_tokens(user_id, token_hash, created_at) VALUES (?, ?, ?)",
+                             (user["id"], token_hash(raw), utcnow().isoformat(timespec="seconds")))
+            return JSONResponse({"ok": True, "token": raw}, headers={"Cache-Control": "no-store"})
 
         @app.get("/auth/csrf")
         def issue_csrf() -> JSONResponse:
@@ -315,6 +392,19 @@ def _set_auth_cookies(response, token: str, csrf: str, expires: str, secure: boo
                         path="/", max_age=SESSION_HOURS * 3600, expires=expires_at)
     response.set_cookie(CSRF_COOKIE, csrf, httponly=False, secure=secure, samesite="lax",
                         path="/", max_age=SESSION_HOURS * 3600, expires=expires_at)
+
+
+_LANDING_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#080d19"><title>Agent Budget Guard · Token intelligence</title>
+<style>
+:root{color-scheme:dark;--bg:#080d19;--panel:#101a2b;--muted:#91a1ba;--text:#edf4ff;--mint:#54e0c1;--blue:#6b9cff;--line:rgba(151,180,225,.15)}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 78% 34%,rgba(38,104,177,.2),transparent 36%),radial-gradient(ellipse at 15% 85%,rgba(34,190,164,.1),transparent 30%),var(--bg);color:var(--text);font:15px/1.6 Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;overflow-x:hidden}.top{max-width:1160px;margin:auto;padding:26px 28px;display:flex;align-items:center;justify-content:space-between}.brand{display:flex;gap:11px;align-items:center;font-weight:800;letter-spacing:-.03em}.mark{width:36px;height:36px;border-radius:11px;background:linear-gradient(145deg,#61e7c8,#347bdc);display:grid;place-items:center;color:#071321;box-shadow:0 0 28px #48d9c344}.mark svg{width:22px}.nav{display:flex;gap:22px;align-items:center}.nav a{color:#aab8cc;text-decoration:none}.nav .signin{border:1px solid var(--line);padding:9px 15px;border-radius:10px;color:#e8f1ff}.wrap{max-width:1160px;margin:auto;padding:48px 28px 80px}.hero{display:grid;grid-template-columns:1.02fr .98fr;gap:46px;align-items:center;min-height:530px}.eyebrow{display:inline-flex;gap:9px;align-items:center;border:1px solid rgba(84,224,193,.24);background:rgba(84,224,193,.07);padding:7px 12px;border-radius:999px;color:var(--mint);font-size:11px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}.pulse{width:7px;height:7px;border-radius:50%;background:var(--mint);box-shadow:0 0 12px var(--mint)}h1{font-size:clamp(46px,6vw,76px);letter-spacing:-.065em;line-height:1.02;margin:23px 0 18px;max-width:650px}h1 span{background:linear-gradient(95deg,#fff 10%,#8bb8ff 55%,#5be2c2);-webkit-background-clip:text;background-clip:text;color:transparent}.lead{font-size:17px;color:var(--muted);max-width:570px;line-height:1.8}.actions{display:flex;gap:12px;flex-wrap:wrap;margin:30px 0 22px}.btn{display:inline-flex;align-items:center;gap:10px;padding:13px 19px;border-radius:12px;text-decoration:none;font-weight:750;transition:transform .2s,box-shadow .2s}.btn:hover{transform:translateY(-2px)}.primary{background:linear-gradient(110deg,#4c8df5,#4cceb9);color:#061321;box-shadow:0 10px 32px #3d9ce633}.secondary{background:#111d30;border:1px solid var(--line);color:#e8f1ff}.micro{color:#72839c;font-size:12px}.visual{position:relative;min-height:430px;display:grid;place-items:center}.glow{position:absolute;width:330px;height:330px;border-radius:50%;background:#2b8dce22;filter:blur(40px)}.orbit{position:absolute;width:390px;height:260px;border:1px solid #71a8db35;border-radius:50%;transform:rotate(-25deg)}.orbit.two{width:440px;height:300px;transform:rotate(38deg);border-color:#56dfc12b}.core{position:relative;width:min(330px,82vw);padding:24px;border:1px solid #9abce33a;border-radius:24px;background:linear-gradient(145deg,rgba(24,43,68,.96),rgba(10,19,33,.96));box-shadow:0 30px 90px #0008,0 0 60px #4c9dca1b;backdrop-filter:blur(16px);transform:rotate(-3deg);animation:float 6s ease-in-out infinite}.core-head{display:flex;justify-content:space-between;align-items:center;color:#a9bad0;font-size:12px}.live{color:var(--mint);font-size:10px;letter-spacing:.12em}.big{font-size:34px;font-weight:850;letter-spacing:-.05em;margin:17px 0 2px}.sub{color:#8396b1;font-size:11px}.bars{height:105px;display:flex;align-items:end;gap:9px;margin:20px 0 15px}.bars i{display:block;flex:1;border-radius:7px 7px 3px 3px;background:linear-gradient(180deg,#61e2c3,#4284d9);box-shadow:0 0 16px #5bd9c422;animation:grow 1.1s ease both}.bars i:nth-child(1){height:30%}.bars i:nth-child(2){height:49%}.bars i:nth-child(3){height:38%}.bars i:nth-child(4){height:68%}.bars i:nth-child(5){height:56%}.bars i:nth-child(6){height:88%}.bars i:nth-child(7){height:72%}.core-foot{display:flex;justify-content:space-between;border-top:1px solid var(--line);padding-top:13px;color:#91a4bd;font-size:11px}.float-card{position:absolute;padding:12px 15px;border:1px solid var(--line);border-radius:13px;background:#111f33eF;box-shadow:0 15px 45px #0006;backdrop-filter:blur(12px);font-size:12px}.float-card b{display:block;font-size:17px}.fc1{top:54px;right:0}.fc1 b{color:var(--mint)}.fc2{bottom:54px;left:0}.fc2 b{color:#91b9ff}@keyframes float{0%,100%{transform:translateY(0) rotate(-3deg)}50%{transform:translateY(-12px) rotate(-1deg)}}@keyframes grow{from{height:4%}to{}}.features{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:42px}.feature{padding:22px;border:1px solid var(--line);border-radius:17px;background:linear-gradient(145deg,#111d30cc,#0d1727cc)}.feature-icon{width:36px;height:36px;display:grid;place-items:center;border-radius:11px;background:#5be0c114;color:var(--mint);font-size:18px}.feature h2{font-size:16px;margin:13px 0 4px}.feature p{font-size:13px;color:var(--muted);margin:0}.foot{margin-top:36px;text-align:center;color:#667992;font-size:11px}@media(max-width:760px){.top{padding:20px}.nav a:not(.signin){display:none}.wrap{padding:28px 20px 55px}.hero{grid-template-columns:1fr;gap:8px;min-height:0}.visual{min-height:370px;order:2}.features{grid-template-columns:1fr}h1{font-size:51px}.lead{font-size:15px}.fc1{right:2px}.fc2{left:0}}
+</style></head><body>
+<header class="top"><div class="brand"><span class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8 20 7v10l-8 4.2L4 17V7z"/><path d="m8 12 2.5 2.5L16.5 8"/></svg></span>Agent Budget Guard</div><nav class="nav"><a href="#features">Features</a><a href="/login" class="signin">Sign in</a></nav></header>
+<main class="wrap"><section class="hero"><div><div class="eyebrow"><span class="pulse"></span> Codex usage · budgets · visibility</div><h1>Make every token <span>count.</span></h1><p class="lead">See where your AI coding tokens go. Track usage, understand daily trends, and stay ahead of your monthly budget — with a private dashboard built for your workflow.</p><div class="actions"><a class="btn primary" href="/signup">Create account <span aria-hidden="true">↗</span></a><a class="btn secondary" href="/login">Sign in <span aria-hidden="true">→</span></a></div><div class="micro">Private by account · Token-only usage data · Built for Codex CLI</div></div>
+<div class="visual" aria-label="Illustrative token usage analytics graphic"><div class="glow"></div><div class="orbit"></div><div class="orbit two"></div><div class="core"><div class="core-head"><span>USAGE OVERVIEW</span><span class="live">● LIVE PREVIEW</span></div><div class="big">49,900 <span style="font-size:13px;color:#7e91ac;font-weight:600">tokens</span></div><div class="sub">Illustrative monthly usage</div><div class="bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="core-foot"><span>INPUT + CACHED</span><span>OUTPUT</span><span>MONTHLY BUDGET</span></div></div><div class="float-card fc1"><span>Budget status</span><b>49.9% used</b><span style="color:#8194ad">50,100 remaining</span></div><div class="float-card fc2"><span>Daily insights</span><b>↗ Usage trends</b><span style="color:#8194ad">Understand your activity</span></div></div></section>
+<section class="features" id="features"><article class="feature"><div class="feature-icon">◈</div><h2>Usage visibility</h2><p>Understand input, cached and output token usage in one place.</p></article><article class="feature"><div class="feature-icon">◎</div><h2>Budget awareness</h2><p>Set a monthly token limit with 80% warnings and exceeded status.</p></article><article class="feature"><div class="feature-icon">⌁</div><h2>Private by design</h2><p>Your hosted account keeps usage records separated from other users.</p></article></section><div class="foot">Agent Budget Guard · Token visibility for your AI workflow</div></main></body></html>"""
+
+_AUTH_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>__MODE__ · Agent Budget Guard</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#08111f;color:#e8f0fb;font:15px system-ui}.panel{width:min(420px,calc(100% - 36px));padding:30px;border:1px solid #22344d;border-radius:18px;background:#101d30}h1{margin:0 0 6px}p,.hint{color:#91a5be;font-size:13px}label{display:block;margin:16px 0 6px}input{width:100%;box-sizing:border-box;padding:12px;border-radius:9px;border:1px solid #315071;background:#091625;color:white}button{width:100%;margin-top:20px;padding:12px;border:0;border-radius:9px;background:#286cc4;color:white;font-weight:700;cursor:pointer}.link{color:#55d8c1}.error{color:#ff929a;min-height:20px}a{color:#55d8c1}</style></head><body><main class="panel"><h1 id="heading">__MODE__</h1><p>Agent Budget Guard account</p><form id="auth"><label>Email</label><input id="email" type="email" autocomplete="email" required maxlength="254"><label>Password</label><input id="password" type="password" autocomplete="__AUTOCOMPLETE__" required minlength="12" maxlength="1024"><div class="hint" id="password-hint">At least 12 characters.</div><button id="submit" type="submit">__MODE__</button><div class="error" id="error" role="alert"></div></form><p id="switch"></p><p><a href="/">← Home</a></p></main><script>const mode='__MODE__',heading=document.getElementById('heading'),submit=document.getElementById('submit');const signup=mode==='signup';heading.textContent=signup?'Create your account':'Welcome back';submit.textContent=signup?'Create account':'Sign in';document.getElementById('password').autocomplete=signup?'new-password':'current-password';document.getElementById('password-hint').style.display=signup?'block':'none';document.getElementById('switch').innerHTML=signup?'Already registered? <a href="/login">Sign in</a>':'New here? <a href="/signup">Create an account</a>';async function csrf(){const r=await fetch('/auth/csrf');if(!r.ok)throw Error('Could not start secure session.');return (await r.json()).csrf_token}document.getElementById('auth').addEventListener('submit',async e=>{e.preventDefault();const error=document.getElementById('error');submit.disabled=true;error.textContent='';try{const token=await csrf();const r=await fetch('/auth/'+(signup?'signup':'login'),{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':token},body:JSON.stringify({email:document.getElementById('email').value,password:document.getElementById('password').value})});const d=await r.json();if(!r.ok)throw Error(d.message||'Authentication failed.');location.href='/dashboard'}catch(err){error.textContent=err.message}finally{submit.disabled=false}});</script></body></html>""".replace("__AUTOCOMPLETE__", "new-password")
 
 
 _PAGE = r'''<!doctype html>

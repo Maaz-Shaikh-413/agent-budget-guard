@@ -2,8 +2,11 @@
 import json
 import sqlite3
 import subprocess
+import tempfile
+import urllib.request
+import urllib.error
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import typer
 import uvicorn
@@ -19,6 +22,7 @@ from agent_budget_guard.tracker import (
 )
 from agent_budget_guard.codex_reader import (
     DEFAULT_IMPORT_DB,
+    DEFAULT_CODEX_SESSIONS,
     calculate_codex_cost,
     import_codex_usage,
     load_codex_usage_daily,
@@ -264,6 +268,51 @@ def export(
     console.print(f"[green]Exported {count} usage record(s) to {output}.[/green]")
 
 
+@app.command("cloud-sync")
+def cloud_sync(
+    url: str = typer.Option(..., "--url", help="Hosted Agent Budget Guard base URL (HTTPS)"),
+    token: str = typer.Option(..., "--token", envvar="AGENT_BUDGET_GUARD_SYNC_TOKEN", help="Account sync token (or AGENT_BUDGET_GUARD_SYNC_TOKEN)"),
+    database: Path = typer.Option(DEFAULT_IMPORT_DB, "--database", help="Local Codex usage SQLite ledger"),
+    sessions_dir: Path = typer.Option(DEFAULT_CODEX_SESSIONS, "--sessions-dir", help="Local Codex sessions directory"),
+):
+    """Import local Codex sessions and upload token-only usage to your hosted account."""
+    from agent_budget_guard.usage_bundle import export_local_usage_bundle
+    from urllib.parse import urlsplit
+    parsed = urlsplit(url.rstrip("/"))
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        console.print("[red]The hosted URL must be a valid HTTPS origin.[/red]")
+        raise typer.Exit(code=1)
+    if not token.strip():
+        console.print("[red]A sync token is required.[/red]")
+        raise typer.Exit(code=1)
+    with tempfile.TemporaryDirectory(prefix="abg-sync-") as temp:
+        bundle = Path(temp) / "usage-bundle.json"
+        try:
+            _totals, _records, newly_imported = import_codex_usage(sessions_dir, database)
+            count = export_local_usage_bundle(database, bundle)
+            payload = bundle.read_bytes()
+            request = urllib.request.Request(
+                parsed.geturl().rstrip("/") + "/api/cloud-sync", data=payload,
+                headers={"Content-Type": "application/json", "Authorization": "Bearer " + token.strip()},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            message = "Cloud sync was rejected. Check the URL and sync token."
+            try:
+                detail = json.loads(error.read().decode("utf-8"))
+                message = detail.get("message", message)
+            except (ValueError, UnicodeDecodeError):
+                pass
+            console.print(f"[red]{message} (HTTP {error.code})[/red]")
+            raise typer.Exit(code=1)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            console.print(f"[red]Cloud sync failed: {error}[/red]")
+            raise typer.Exit(code=1)
+    console.print(f"[green]Cloud sync complete. Read {newly_imported} new local Codex record(s); sent {count}; imported {result.get('imported', 0)}; duplicates skipped {result.get('skipped', 0)}.[/green]")
+
+
 @app.command("export-bundle")
 def export_bundle(
     output: Path = typer.Option(Path("codex-usage-bundle.json"), "--output", help="Output JSON bundle path"),
@@ -352,10 +401,20 @@ def web(
     config_file: Path = typer.Option(DEFAULT_CONFIG_FILE, "--config-file", help="Path to local budget config JSON"),
     port: int = typer.Option(8000, "--port", min=1, max=65535, help="Local dashboard port"),
     host: str = typer.Option("127.0.0.1", "--host", help="Dashboard bind address (defaults to loopback)"),
+    hosted_mode: bool = typer.Option(False, "--hosted-mode", help="Enable hosted authentication and private accounts"),
+    hosted_database: Optional[Path] = typer.Option(None, "--hosted-database", help="Persistent SQLite database for hosted accounts"),
 ):
-    """Start the local read-only web dashboard."""
-    console.print(f"[green]Dashboard available at http://{host}:{port}[/green]")
-    uvicorn.run(create_app(database, config_file), host=host, port=port)
+    """Start the local dashboard or hosted account application."""
+    if hosted_mode and hosted_database is None:
+        console.print("[red]--hosted-database is required with --hosted-mode.[/red]")
+        raise typer.Exit(code=1)
+    if hosted_mode and hosted_database == database:
+        console.print("[red]Hosted database must be separate from the local usage ledger.[/red]")
+        raise typer.Exit(code=1)
+    application = create_app(database, config_file, hosted_mode=hosted_mode, hosted_database=hosted_database)
+    scheme = "https" if hosted_mode else "http"
+    console.print(f"[green]Dashboard available at {scheme}://{host}:{port} (HTTPS must terminate at a trusted reverse proxy for hosted mode)[/green]")
+    uvicorn.run(application, host=host, port=port)
 
 if __name__ == "__main__":
     app()

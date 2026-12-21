@@ -40,6 +40,9 @@ MIGRATIONS = (
     )""",
     "CREATE INDEX usage_user_timestamp_idx ON usage(user_id, event_timestamp)",
     "CREATE INDEX sessions_user_idx ON sessions(user_id)",
+    "CREATE TABLE hosted_budgets (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, monthly_tokens INTEGER NOT NULL CHECK (monthly_tokens > 0), updated_at TEXT NOT NULL)",
+    "CREATE TABLE api_tokens (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT)",
+    "CREATE INDEX api_tokens_user_idx ON api_tokens(user_id)",
 )
 
 

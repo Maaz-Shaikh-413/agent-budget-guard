@@ -4,3 +4,33 @@ __pycache__/
 .DS_Store
 .agent-budget-guard/
 .pytest_cache/
+
+# Local databases and production data
+data/
+backups/
+*.sqlite
+*.sqlite3
+*.db
+
+# Secrets and environment configuration
+.env
+.env.*
+!.env.example
+
+# Local usage exports
+codex-usage.csv
+
+# Local databases and production data
+data/
+backups/
+*.sqlite
+*.sqlite3
+*.db
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Local usage exports
+codex-usage.csv

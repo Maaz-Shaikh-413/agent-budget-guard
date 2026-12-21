@@ -3,11 +3,13 @@ import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
+from typer.testing import CliRunner
 from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_budget_guard.budget import set_monthly_budget
 from agent_budget_guard.web import create_app
+from agent_budget_guard.cli import app as cli_app
 
 
 class WebDashboardTests(unittest.TestCase):
@@ -18,6 +20,26 @@ class WebDashboardTests(unittest.TestCase):
             if getattr(route, "path", None) == path and method in getattr(route, "methods", set())
         )
         return route.endpoint()
+
+    def test_cli_can_start_hosted_mode_with_separate_persistent_database(self):
+        with tempfile.TemporaryDirectory() as temp, patch("agent_budget_guard.cli.uvicorn.run") as server:
+            hosted_db = Path(temp) / "hosted.sqlite"
+            result = CliRunner().invoke(cli_app, [
+                "web", "--hosted-mode", "--hosted-database", str(hosted_db),
+                "--host", "127.0.0.1", "--port", "8123",
+            ])
+            self.assertEqual(result.exit_code, 0, result.output)
+            application = server.call_args.args[0]
+            self.assertTrue(application.state.hosted_mode)
+            self.assertEqual(application.state.hosted_database, hosted_db)
+            self.assertTrue(hosted_db.exists())
+
+    def test_cli_rejects_hosted_mode_without_a_separate_database(self):
+        with patch("agent_budget_guard.cli.uvicorn.run") as server:
+            result = CliRunner().invoke(cli_app, ["web", "--hosted-mode"])
+            self.assertEqual(result.exit_code, 1)
+            self.assertIn("--hosted-database is required", result.output)
+            server.assert_not_called()
 
     def test_page_has_responsive_dashboard_structure_and_refresh_controls(self):
         with tempfile.TemporaryDirectory() as temp:

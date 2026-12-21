@@ -98,9 +98,38 @@ class HostedAuthTests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
             with sqlite3.connect(personal) as conn:
                 self.assertEqual(conn.execute("SELECT model FROM usage").fetchone()[0], "local-only")
-            self.assertEqual([r[0] for r in versions], list(range(1, 7)))
+            self.assertEqual([r[0] for r in versions], list(range(1, 10)))
             self.assertIn("user_id", [row[1] for row in usage_info])
             self.assertTrue(unique_indexes)
+
+
+    def test_hosted_monthly_budget_is_user_scoped_and_reflected_in_dashboard(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = Path(temp) / "hosted.sqlite"
+            app = create_app(hosted_mode=True, hosted_database=db)
+            owner = self.signup(app, "budget-owner@example.com")
+            other = self.signup(app, "other-owner@example.com")
+            csrf = owner["abg_csrf"]
+            import asyncio
+            saved = asyncio.run(async_call(app, "/api/me/budget", "PUT", {"monthly_tokens": 1000}, owner, csrf))
+            self.assertEqual(saved.status_code, 200, saved.body)
+            summary = json.loads(call(app, "/api/me/dashboard", cookies=owner).body)
+            self.assertEqual(summary["budget"]["budget"], 1000)
+            self.assertEqual(summary["budget"]["used"], 0)
+            with sqlite3.connect(db) as conn:
+                conn.execute("INSERT INTO usage(user_id, source, event_id, model, input_tokens, output_tokens, cached_input_tokens, event_timestamp) VALUES (1, 'test', 'budget-event', 'model', 800, 0, 0, ?)", (datetime.now(timezone.utc).date().isoformat() + "T12:00:00Z",))
+            warning = json.loads(call(app, "/api/me/dashboard", cookies=owner).body)["budget"]
+            self.assertTrue(warning["warning"])
+            self.assertEqual(warning["percentage"], 80.0)
+            exceeded_save = asyncio.run(async_call(app, "/api/me/budget", "PUT", {"monthly_tokens": 700}, owner, csrf))
+            self.assertEqual(exceeded_save.status_code, 200)
+            self.assertTrue(json.loads(call(app, "/api/me/dashboard", cookies=owner).body)["budget"]["exceeded"])
+            other_summary = json.loads(call(app, "/api/me/dashboard", cookies=other).body)
+            self.assertIsNone(other_summary["budget"])
+            invalid = asyncio.run(async_call(app, "/api/me/budget", "PUT", {"monthly_tokens": True}, owner, csrf))
+            self.assertEqual(invalid.status_code, 400)
+            no_csrf = asyncio.run(async_call(app, "/api/me/budget", "PUT", {"monthly_tokens": 100}, owner))
+            self.assertEqual(no_csrf.status_code, 403)
 
     def test_failed_migration_rolls_back_and_preserves_legacy_local_usage(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -180,6 +209,41 @@ class HostedAuthTests(unittest.TestCase):
             with sqlite3.connect(db) as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
 
+    def test_hosted_landing_auth_pages_and_sync_token_workflow(self):
+        import asyncio
+        with tempfile.TemporaryDirectory() as temp:
+            app = create_app(hosted_mode=True, hosted_database=Path(temp) / "hosted.sqlite")
+            home = call(app, "/")
+            login_page = call(app, "/login")
+            signup_page = call(app, "/signup")
+            self.assertEqual(home.status_code, 200)
+            self.assertIn(b"Create account", home.body)
+            self.assertIn(b"Sign in", home.body)
+            self.assertIn(b"Welcome back", login_page.body)
+            self.assertIn(b"Create your account", signup_page.body)
+            cookies = self.signup(app, "sync@example.com")
+            csrf = cookies["abg_csrf"]
+            created = asyncio.run(async_call(app, "/api/me/sync-token", "POST", {}, cookies, csrf))
+            self.assertEqual(created.status_code, 200, created.body)
+            token = json.loads(created.body)["token"]
+            self.assertTrue(token.startswith("abg_"))
+            denied = asyncio.run(async_call(app, "/api/cloud-sync", "POST", {}, extra_headers={"Authorization": "Bearer wrong"}))
+            self.assertEqual(denied.status_code, 401)
+            bundle = {"format": "agent-budget-guard-usage", "version": 1, "records": [
+                {"event_id": "sync-event-1", "timestamp": "2026-12-17T10:00:00Z", "model": "codex-test",
+                 "input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 25}
+            ]}
+            synced = asyncio.run(async_call(app, "/api/cloud-sync", "POST", bundle,
+                extra_headers={"Authorization": "Bearer " + token}))
+            self.assertEqual(synced.status_code, 200, synced.body)
+            self.assertEqual(json.loads(synced.body)["imported"], 1)
+            with sqlite3.connect(Path(temp) / "hosted.sqlite") as conn:
+                stored = conn.execute("SELECT token_hash FROM api_tokens").fetchone()[0]
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0], 1)
+            from agent_budget_guard.hosted_auth import token_hash
+            self.assertEqual(stored, token_hash(token))
+            self.assertNotEqual(stored, token)
+
     def test_duplicate_signup_has_generic_response(self):
         import asyncio
         with tempfile.TemporaryDirectory() as temp:
@@ -245,6 +309,19 @@ class HostedAuthTests(unittest.TestCase):
             self.assertEqual(sync.status_code, 403)
             importer.assert_not_called()
 
+    def test_private_dashboard_exposes_usage_import_and_monthly_budget_controls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = create_app(hosted_mode=True, hosted_database=Path(temp) / "hosted.sqlite")
+            cookies = self.signup(app, "dashboard-controls@example.com")
+            page = call(app, "/dashboard", cookies=cookies)
+            body = page.body.decode()
+            self.assertEqual(page.status_code, 200)
+            self.assertIn('id="usage-file"', body)
+            self.assertIn('id="import-usage"', body)
+            self.assertIn('id="monthly-budget"', body)
+            self.assertIn('/api/me/budget', body)
+            self.assertIn('/api/me/usage/import', body)
+
     def test_private_dashboard_and_api_isolate_two_users_and_ignore_supplied_user_ids(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -291,7 +368,8 @@ class HostedAuthTests(unittest.TestCase):
             )
             unauthorized_page = call(app, "/dashboard")
             self.assertEqual(unauthorized_api.status_code, 401)
-            self.assertEqual(unauthorized_page.status_code, 401)
+            self.assertEqual(unauthorized_page.status_code, 303)
+            self.assertEqual(unauthorized_page.headers.get("location"), "/login?next=/dashboard")
 
             private_page = call(app, "/dashboard", cookies=first_cookies)
             self.assertEqual(private_page.status_code, 200)

@@ -23,3 +23,7 @@ codex-usage.csv
 .env.*
 **/.env
 **/.env.*
+
+# Deployment data and backups
+data/
+backups/

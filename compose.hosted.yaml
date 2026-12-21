@@ -1,0 +1,29 @@
+services:
+  app:
+    build: .
+    environment:
+      AGENT_BUDGET_GUARD_DEMO: "false"
+      AGENT_BUDGET_GUARD_COOKIE_SECURE: "true"
+      FORWARDED_ALLOW_IPS: "172.30.0.1"
+    command:
+      - python
+      - -m
+      - agent_budget_guard.cli
+      - web
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --hosted-mode
+      - --hosted-database
+      - /data/hosted.sqlite
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
